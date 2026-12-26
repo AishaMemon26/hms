@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../../api';
+import { subscribeDbChange, subscribeRemoteSync } from '../../api/store';
+import { normalizeDateIST } from '../../api/telemedicine';
 import { flushSyncNow, getCloudSyncStatus, pullServerSnapshot, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
 import { integrationsClient } from '../../api/integrationsClient';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
@@ -125,6 +127,8 @@ export function TelemedicinePage() {
   const [newPatientAge, setNewPatientAge] = useState('30');
   const [patientId, setPatientId] = useState('');
   const [doctorId, setDoctorId] = useState('');
+  const [bookScheduleId, setBookScheduleId] = useState('');
+  const bookingLockRef = useRef(false);
   const [schedDate, setSchedDate] = useState(() => todayIST());
   const [slotTime, setSlotTime] = useState('');
   const [complaint, setComplaint] = useState('');
@@ -194,7 +198,7 @@ export function TelemedicinePage() {
       const eligibleDoctors =
         can('telemedicine.approve') || session.activeRoleCode !== 'doctor'
           ? allEligible
-          : allEligible.filter((d) => d.doctorId === session.userId);
+          : allEligible.filter((d) => d.doctorId === (ws.doctorIdentity.doctorUserId ?? session.userId));
       const patients = can('patients.view') ? api.patients.search(session, '') : [];
       return { ws, eligibleDoctors, patients, error: null };
     } catch (err) {
@@ -218,10 +222,11 @@ export function TelemedicinePage() {
     return list.filter((s) => s.departmentName === bookDepartment);
   }, [workspace.ws?.schedules, bookDepartment]);
 
-  const activeDocId =
-    doctorId && filteredBookingSchedules.some((s) => s.doctorId === doctorId)
-      ? doctorId
-      : filteredBookingSchedules[0]?.doctorId || '';
+  const selectedBookingSchedule =
+    (bookScheduleId ? filteredBookingSchedules.find((s) => s.id === bookScheduleId) : undefined) ??
+    (doctorId ? filteredBookingSchedules.find((s) => s.doctorId === doctorId) : undefined) ??
+    filteredBookingSchedules[0];
+  const activeDocId = selectedBookingSchedule?.doctorId || '';
   const activePatientId = patientId || workspace.patients?.[0]?.id || '';
 
   // Check selected doctor's Google Meet config status (NEVER returns raw URL before booking!)
@@ -230,7 +235,7 @@ export function TelemedicinePage() {
       setDocMeetStatus(null);
       return;
     }
-    const sched = filteredBookingSchedules.find((s) => s.doctorId === activeDocId);
+    const sched = selectedBookingSchedule;
     let cancelled = false;
     setDocMeetStatus(null);
     setDocMeetStatusLoading(true);
@@ -252,26 +257,42 @@ export function TelemedicinePage() {
     return () => {
       cancelled = true;
     };
-  }, [session?.hospitalId, activeDocId, tab, filteredBookingSchedules, tick]);
+  }, [session?.hospitalId, activeDocId, selectedBookingSchedule?.branchId, tab, tick]);
 
   const slots = useMemo(() => {
     void tick;
     if (!session || !activeDocId || !schedDate) return [];
     try {
-      return api.telemedicine.getAvailableSlots(session, activeDocId, schedDate);
+      return api.telemedicine.getAvailableSlots(
+        session,
+        activeDocId,
+        schedDate,
+        selectedBookingSchedule?.branchId,
+        selectedBookingSchedule?.id
+      );
     } catch {
       return [];
     }
-  }, [session, activeDocId, schedDate, tick]);
+  }, [session, activeDocId, schedDate, selectedBookingSchedule?.branchId, selectedBookingSchedule?.id, tick]);
 
   const refresh = () => setTick((t) => t + 1);
 
-  // Live waiting-room synchronization for doctors & reception: pull immediately on mount, then poll every 8s
+  // Live synchronization: react immediately to same-tab DB writes & SSE/server snapshot updates
   useEffect(() => {
-    if (!session?.hospitalId || tab !== 'queue') return;
+    const unsubDb = subscribeDbChange(() => setTick((t) => t + 1));
+    const unsubRemote = subscribeRemoteSync(() => setTick((t) => t + 1));
+    return () => {
+      unsubDb();
+      unsubRemote();
+    };
+  }, []);
+
+  // Waiting-room server pull: pull immediately on mount/tab switch, then poll every 8s while on queue tab
+  useEffect(() => {
+    if (!session?.hospitalId) return;
     let active = true;
     const syncOnce = (isInitial: boolean) => {
-      if (isInitial) {
+      if (isInitial && tab === 'queue') {
         setQueueSyncing(true);
         setQueueSyncError(null);
       }
@@ -282,18 +303,18 @@ export function TelemedicinePage() {
           if (updated) setTick((t) => t + 1);
         })
         .catch((err) => {
-          if (!active || !isInitial) return;
+          if (!active || !isInitial || tab !== 'queue') return;
           setQueueSyncError(err instanceof Error ? err.message : 'Unable to sync latest appointments from server.');
         })
         .finally(() => {
-          if (active && isInitial) setQueueSyncing(false);
+          if (active && isInitial && tab === 'queue') setQueueSyncing(false);
         });
     };
     syncOnce(true);
-    const syncId = window.setInterval(() => syncOnce(false), 8000);
+    const syncId = tab === 'queue' ? window.setInterval(() => syncOnce(false), 8000) : null;
     return () => {
       active = false;
-      window.clearInterval(syncId);
+      if (syncId) window.clearInterval(syncId);
     };
   }, [session?.hospitalId, tab]);
 
@@ -315,8 +336,22 @@ export function TelemedicinePage() {
   }
 
   const { ws, eligibleDoctors, patients } = workspace;
-  const { schedules, allSchedules, scheduleLocations, sessions, policy, notifications, reports, doctorIdentity, doctorMatchedSessionIds } = ws;
+  const {
+    schedules,
+    allSchedules,
+    scheduleLocations,
+    duplicateScheduleIds = [],
+    sessions,
+    policy,
+    notifications,
+    reports,
+    myReports,
+    doctorIdentity,
+    doctorMatchedSessionIds,
+    missingSessionAppointments = [],
+  } = ws;
   const matchedDocSessionIds = new Set(doctorMatchedSessionIds ?? []);
+  const reminderSessionIds = new Set(notifications.map((n) => n.teleconsultId));
 
   const isDoctorView = session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident';
   const doctorMappingBroken = isDoctorView && !doctorIdentity.resolved;
@@ -324,14 +359,19 @@ export function TelemedicinePage() {
   const canManageSchedule = (targetDoctorId?: string) => {
     if (can('telemedicine.approve')) return true;
     if (session.activeRoleCode === 'doctor') {
-      return !targetDoctorId || targetDoctorId === session.userId;
+      if (!targetDoctorId) return true;
+      const resolvedTarget = scheduleLocations[
+        allSchedules.find((s) => s.doctorId === targetDoctorId)?.id ?? ''
+      ]?.canonicalDoctorUserId;
+      return (resolvedTarget ?? targetDoctorId) === (doctorIdentity.doctorUserId ?? session.userId);
     }
     return false;
   };
 
+  // Rely strictly on server-authorized workspace sessions (never apply a second raw doctorId filter)
   const myOrBranchSessions = isDoctorView
-    ? doctorIdentity.resolved && doctorIdentity.doctorUserId
-      ? sessions.filter((s) => matchedDocSessionIds.has(s.id) || s.doctorId === doctorIdentity.doctorUserId)
+    ? doctorIdentity.resolved
+      ? sessions.filter((s) => matchedDocSessionIds.has(s.id))
       : []
     : sessions;
 
@@ -340,9 +380,10 @@ export function TelemedicinePage() {
   );
 
   const todayIso = todayIST();
+  const isTodayIST = (d: string) => normalizeDateIST(d) === todayIso;
   const filterCounts: Record<QueueFilter, number> = {
     all: myOrBranchSessions.length,
-    today: myOrBranchSessions.filter((s) => s.scheduledDate === todayIso).length,
+    today: myOrBranchSessions.filter((s) => isTodayIST(s.scheduledDate)).length,
     waiting: myOrBranchSessions.filter((s) => s.status === 'patient_waiting').length,
     in_progress: myOrBranchSessions.filter((s) => s.status === 'in_consultation').length,
     upcoming: myOrBranchSessions.filter((s) => s.status === 'booked').length,
@@ -354,7 +395,7 @@ export function TelemedicinePage() {
 
   const displayedSessions = myOrBranchSessions.filter((s) => {
     if (queueFilter === 'all') return true;
-    if (queueFilter === 'today') return s.scheduledDate === todayIso;
+    if (queueFilter === 'today') return isTodayIST(s.scheduledDate);
     if (queueFilter === 'waiting') return s.status === 'patient_waiting';
     if (queueFilter === 'in_progress') return s.status === 'in_consultation';
     if (queueFilter === 'upcoming') return s.status === 'booked';
@@ -363,7 +404,7 @@ export function TelemedicinePage() {
     return true;
   });
 
-  const selectedSchedule = filteredBookingSchedules.find((s) => s.doctorId === activeDocId);
+  const selectedSchedule = selectedBookingSchedule;
   const selectedSlotTime =
     slotTime && slots.some((s) => s.time === slotTime && s.available)
       ? slotTime
@@ -555,6 +596,7 @@ export function TelemedicinePage() {
   };
 
   const handleBook = async () => {
+    if (bookingLockRef.current || bookingBusy) return;
     if (!activeDocId || !selectedSlotTime) {
       pushToast({ variant: 'error', title: 'Select doctor and an available teleconsult slot.' });
       return;
@@ -577,6 +619,7 @@ export function TelemedicinePage() {
       return;
     }
 
+    bookingLockRef.current = true;
     setBookingBusy(true);
     try {
       let targetPatientId = activePatientId;
@@ -619,11 +662,14 @@ export function TelemedicinePage() {
       const created = api.telemedicine.bookTeleconsultation(session, {
         patientId: targetPatientId,
         doctorId: activeDocId,
+        scheduleId: selectedBookingSchedule?.id,
+        branchId: selectedBookingSchedule?.branchId,
         scheduledDate: schedDate,
         slotTime: selectedSlotTime,
         chiefComplaint: complaint,
         isFirstConsult,
       });
+      refresh();
 
       const baseBooking = {
         teleconsultId: created.id,
@@ -714,6 +760,7 @@ export function TelemedicinePage() {
         message: toFriendlyError(err, 'Unable to confirm appointment.'),
       });
     } finally {
+      bookingLockRef.current = false;
       setBookingBusy(false);
     }
   };
@@ -985,7 +1032,7 @@ export function TelemedicinePage() {
   const openAddScheduleModal = () => {
     const candidate =
       (session.activeRoleCode === 'doctor' && !can('telemedicine.approve')
-        ? eligibleDoctors.find((d) => d.doctorId === session.userId)
+        ? eligibleDoctors.find((d) => d.doctorId === (doctorIdentity.doctorUserId ?? session.userId))
         : undefined) ??
       unscheduledDoctors[0] ??
       eligibleDoctors[0] ??
@@ -1164,9 +1211,12 @@ export function TelemedicinePage() {
       {/* Reports & Telemetry Summary */}
       <div className="space-y-1.5">
         {isDoctorView && (
-          <div className="flex items-center justify-between text-[11px] text-slate-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
             <span>Hospital-wide Summary (all doctors in this hospital)</span>
-            <span>Your assigned queue is shown in My Online Appointments ({myOrBranchSessions.length})</span>
+            <span>
+              Your Assigned Online Appointments: <strong>{myReports?.totalSessions ?? myOrBranchSessions.length}</strong>{' '}
+              ({myReports?.bookedCount ?? 0} upcoming · {myReports?.waitingCount ?? 0} waiting · {myReports?.inConsultationCount ?? 0} active)
+            </span>
           </div>
         )}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
@@ -1322,6 +1372,58 @@ export function TelemedicinePage() {
                 ))}
               </div>
 
+              {missingSessionAppointments.length > 0 && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-bold">
+                        {missingSessionAppointments.length} online appointment(s) are missing a linked video session
+                      </div>
+                      <p className="text-[11px] text-amber-900">
+                        Use Restore Room to safely attach a consultation session without duplicating the appointment.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 pl-6">
+                    {missingSessionAppointments.map((m) => (
+                      <div key={m.appointmentId} className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-200 bg-white px-2.5 py-1.5">
+                        <div className="text-[11px]">
+                          <span className="font-bold text-[#020B2D]">{m.patientName}</span>{' '}
+                          <span className="font-mono text-slate-500">{m.patientUhid}</span> ·{' '}
+                          <span className="font-mono text-slate-500">{m.appointmentId}</span> ·{' '}
+                          <strong>{formatDateDMY(m.scheduledDate)}</strong> {formatTime12h(m.slotTime)} · {m.doctorName}
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            try {
+                              const recovered = api.telemedicine.recoverMissingTeleconsultSession(session, m.appointmentId);
+                              void flushSyncNow();
+                              refresh();
+                              pushToast({
+                                variant: 'success',
+                                title: 'Video session restored',
+                                message: `Room ${recovered.roomCode} linked to appointment ${m.appointmentId}.`,
+                              });
+                            } catch (err) {
+                              pushToast({
+                                variant: 'error',
+                                title: 'Unable to restore session',
+                                message: toFriendlyError(err, 'Please verify doctor identity and branch access.'),
+                              });
+                            }
+                          }}
+                        >
+                          Restore Room
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {doctorMappingBroken ? (
                 <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-xs text-red-900 flex items-start gap-2.5">
                   <AlertTriangle className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
@@ -1369,7 +1471,8 @@ export function TelemedicinePage() {
                     const isAssignedDoctor =
                       doctorIdentity.resolved &&
                       doctorIdentity.isDoctorRoleMember &&
-                      (matchedDocSessionIds.has(tc.id) || doctorIdentity.doctorUserId === tc.doctorId);
+                      matchedDocSessionIds.has(tc.id);
+                    const hasReminder = reminderSessionIds.has(tc.id);
                     const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
                     const shareJoinUrl = toCanonicalJoinUrl(tc.consultJoinUrl) || (isManualDoctorMeet ? '' : tc.meetingUrl || '');
                     return (
@@ -1405,6 +1508,7 @@ export function TelemedicinePage() {
                               tone={tc.paymentStatus === 'paid' ? 'green' : 'red'}
                               label={tc.paymentStatus === 'paid' ? `Paid ${formatINR(tc.feePaise)}` : `Due ${formatINR(tc.feePaise)}`}
                             />
+                            {hasReminder && <StatusChip tone="blue" label="Reminder Active" />}
                           </div>
                           <div className="text-[11px] text-slate-600">
                             <span className="font-mono text-slate-500">Appt ID: {tc.appointmentId}</span> ·{' '}
@@ -2095,6 +2199,7 @@ export function TelemedicinePage() {
                   value={bookDepartment}
                   onChange={(e) => {
                     setBookDepartment(e.target.value);
+                    setBookScheduleId('');
                     setDoctorId('');
                     setSlotTime('');
                   }}
@@ -2105,18 +2210,25 @@ export function TelemedicinePage() {
                 />
                 <Select
                   label="Teleconsult Doctor"
-                  value={activeDocId}
+                  value={selectedBookingSchedule?.id || ''}
                   onChange={(e) => {
-                    setDoctorId(e.target.value);
+                    const nextSch = filteredBookingSchedules.find((s) => s.id === e.target.value);
+                    setBookScheduleId(e.target.value);
+                    setDoctorId(nextSch?.doctorId || '');
                     setSlotTime('');
                   }}
                   options={
                     filteredBookingSchedules.length > 0
                       ? filteredBookingSchedules.map((s) => {
                           const loc = scheduleLocations[s.id];
+                          const disambig =
+                            loc?.sameNameDifferentDoctor && loc?.doctorEmail
+                              ? ` · ${loc.doctorEmail}`
+                              : '';
+                          const timing = s.sessions[0] ? ` · ${s.sessions[0].startTime}-${s.sessions[0].endTime}` : '';
                           return {
-                            value: s.doctorId,
-                            label: `${s.doctorName} (${s.departmentName}${loc ? ` · ${loc.branchName}` : ''}) · ${formatINR(s.feePaise)}`,
+                            value: s.id,
+                            label: `${s.doctorName}${disambig} (${s.departmentName}${loc ? ` · ${loc.branchName}` : ''}${timing}) · ${formatINR(s.feePaise)}`,
                           };
                         })
                       : [{ value: '', label: 'No active teleconsult doctors configured' }]
@@ -2287,6 +2399,18 @@ export function TelemedicinePage() {
             )}
           </div>
 
+          {duplicateScheduleIds.length > 0 && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">Duplicate or Overlapping Active Schedules Detected</div>
+                <p className="mt-0.5">
+                  {duplicateScheduleIds.length} active schedule(s) overlap for the same doctor and branch. Review each card&apos;s branch, email, and ID below before pausing any redundant schedule — historical appointments are preserved.
+                </p>
+              </div>
+            </div>
+          )}
+
           {allSchedules.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center space-y-3">
               <div className="text-sm font-bold text-[#020B2D]">No teleconsultation doctors configured yet</div>
@@ -2308,7 +2432,11 @@ export function TelemedicinePage() {
                   <div
                     key={sch.id}
                     className={`rounded-xl border bg-white p-4 space-y-2.5 ${
-                      sch.isActive ? 'border-slate-200' : 'border-amber-200 bg-amber-50/20'
+                      loc?.duplicateReason
+                        ? 'border-amber-400 bg-amber-50/30'
+                        : sch.isActive
+                          ? 'border-slate-200'
+                          : 'border-amber-200 bg-amber-50/20'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -2316,6 +2444,8 @@ export function TelemedicinePage() {
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-[#020B2D]">{sch.doctorName}</span>
                           {loc?.roleLabel && <StatusChip tone="blue" label={loc.roleLabel} />}
+                          {loc?.duplicateReason && <StatusChip tone="amber" label="Overlap / Duplicate" />}
+                          {loc?.sameNameDifferentDoctor && <StatusChip tone="amber" label="Same Name — Distinct Account" />}
                         </div>
                         <div className="text-xs text-slate-600">{sch.departmentName}</div>
                         {loc && (
@@ -2324,6 +2454,10 @@ export function TelemedicinePage() {
                             {loc.hospitalName} · {loc.branchName}
                           </div>
                         )}
+                        <div className="text-[10px] font-mono text-slate-400">
+                          Schedule: {sch.id}
+                          {loc?.doctorEmail ? ` · ${loc.doctorEmail}` : ''}
+                        </div>
                       </div>
                       <div className="flex flex-col items-end gap-1">
                         <StatusChip tone="green" label={`Fee ${formatINR(sch.feePaise)}`} />

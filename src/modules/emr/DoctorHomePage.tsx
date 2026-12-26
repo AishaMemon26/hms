@@ -13,6 +13,7 @@ import {
   Video,
 } from 'lucide-react';
 import { api } from '../../api';
+import { subscribeDbChange, subscribeRemoteSync } from '../../api/store';
 import { flushSyncNow, pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
@@ -38,6 +39,12 @@ export function DoctorHomePage() {
   useEffect(() => {
     if (!session?.hospitalId) return;
     let active = true;
+    const unsubDb = subscribeDbChange(() => {
+      if (active) setTick((x) => x + 1);
+    });
+    const unsubRemote = subscribeRemoteSync(() => {
+      if (active) setTick((x) => x + 1);
+    });
     void pullServerSnapshot(false)
       .then((updated) => {
         if (active && updated) setTick((x) => x + 1);
@@ -52,6 +59,8 @@ export function DoctorHomePage() {
     }, 8000);
     return () => {
       active = false;
+      unsubDb();
+      unsubRemote();
       window.clearInterval(syncId);
     };
   }, [session?.hospitalId]);

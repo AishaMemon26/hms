@@ -4616,6 +4616,29 @@ export async function createApiApp(): Promise<express.Express> {
      * Never uses an implicit hospital-wide fallback for manual doctor-wise Google Meet mode.
      * Never logs raw meeting URLs or opaque consultation tokens.
      */
+    const resolveServerDoctorUserId = (tenantId: string, rawRef?: string | null): string | undefined => {
+      const ref = String(rawRef || '').trim();
+      if (!ref) return undefined;
+      const directUser = (serverDb.users || []).find((u) => u.id === ref && u.deletedAt === null);
+      if (directUser) {
+        const inTenant =
+          directUser.tenantId === tenantId ||
+          (serverDb.memberships || []).some(
+            (m) => m.userId === directUser.id && m.tenantId === tenantId && m.deletedAt === null
+          );
+        if (inTenant) return directUser.id;
+      }
+      const hrEmp = (serverDb.hrEmployees || []).find(
+        (e) => e.id === ref && e.tenantId === tenantId && e.deletedAt === null && e.linkedUserId
+      );
+      if (hrEmp?.linkedUserId) return hrEmp.linkedUserId;
+      const mem = (serverDb.memberships || []).find(
+        (m) => m.id === ref && m.tenantId === tenantId && m.deletedAt === null
+      );
+      if (mem?.userId) return mem.userId;
+      return undefined;
+    };
+
     const resolveDoctorMeeting = (params: {
       hospitalId: string;
       tenantId: string;
@@ -4686,28 +4709,7 @@ export async function createApiApp(): Promise<express.Express> {
         };
       }
 
-      const resolveServerDoctorUserId = (tenantId: string, rawRef?: string | null): string | undefined => {
-        const ref = String(rawRef || '').trim();
-        if (!ref) return undefined;
-        const directUser = (serverDb.users || []).find((u) => u.id === ref && u.deletedAt === null);
-        if (directUser) {
-          const inTenant =
-            directUser.tenantId === tenantId ||
-            (serverDb.memberships || []).some(
-              (m) => m.userId === directUser.id && m.tenantId === tenantId && m.deletedAt === null
-            );
-          if (inTenant) return directUser.id;
-        }
-        const hrEmp = (serverDb.hrEmployees || []).find(
-          (e) => e.id === ref && e.tenantId === tenantId && e.deletedAt === null && e.linkedUserId
-        );
-        if (hrEmp?.linkedUserId) return hrEmp.linkedUserId;
-        const mem = (serverDb.memberships || []).find(
-          (m) => m.id === ref && m.tenantId === tenantId && m.deletedAt === null
-        );
-        if (mem?.userId) return mem.userId;
-        return undefined;
-      };
+
 
       const rawDoctorRef = tc?.doctorId || appt?.doctorId || params.doctorId;
       const effectiveDoctorId =
@@ -7237,17 +7239,21 @@ export async function createApiApp(): Promise<express.Express> {
             (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
           );
           const teleSch = (serverDb.teleconsultSchedules || []).find(
-            (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
+            (s) =>
+              s.tenantId === hosp.tenantId &&
+              s.deletedAt === null &&
+              s.isActive &&
+              resolveServerDoctorUserId(hosp.tenantId, s.doctorId) === doc.id
           );
           const bookedSlots = new Set(
             (serverDb.appointments || [])
               .filter(
                 (a) =>
                   a.tenantId === hosp.tenantId &&
-                  a.doctorId === doc.id &&
                   a.appointmentDate === dateStr &&
                   a.deletedAt === null &&
-                  a.status !== 'cancelled'
+                  a.status !== 'cancelled' &&
+                  resolveServerDoctorUserId(hosp.tenantId, a.doctorId) === doc.id
               )
               .map((a) => a.slotTime)
           );
@@ -7440,7 +7446,10 @@ export async function createApiApp(): Promise<express.Express> {
       let teleconsultId: string | undefined;
       if (appointmentType === 'teleconsultation') {
         const teleSch = (serverDb.teleconsultSchedules || []).find(
-          (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
+          (s) =>
+            s.tenantId === hosp.tenantId &&
+            s.deletedAt === null &&
+            resolveServerDoctorUserId(hosp.tenantId, s.doctorId) === doctor.id
         );
         teleconsultId = `tc-gst-${crypto.randomUUID().slice(0, 8)}`;
         const roomCode = `GST-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;

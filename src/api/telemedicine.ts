@@ -20,8 +20,70 @@ import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, req
 import { CANONICAL_TELEMEDICINE_LABEL, isMembershipUsable, isTelemedicineDepartment, normalizeDepartmentLabel } from './doctorDirectory';
 import { emrApi } from './emr';
 import { TELECONSULT_TRANSITIONS, assertTransition } from '../utils/stateMachine';
-import { nowISO } from '../utils/format';
+import { nowISO, toISTDateISO } from '../utils/format';
 import { TELEMEDICINE_LEGAL_DISCLAIMER } from './seedStep9b';
+
+export type TeleconsultDiagnosticCode =
+  | 'DOCTOR_IDENTITY_RESOLVED'
+  | 'DOCTOR_IDENTITY_AMBIGUOUS'
+  | 'RECEPTION_BOOKING_CREATED'
+  | 'TELECONSULT_SESSION_CREATED'
+  | 'TELECONSULT_SESSION_MISSING'
+  | 'APPOINTMENT_DOCTOR_MISMATCH'
+  | 'SESSION_DOCTOR_MISMATCH'
+  | 'TENANT_MISMATCH'
+  | 'BRANCH_MISMATCH'
+  | 'APPOINTMENT_EXCLUDED_BY_STATUS'
+  | 'APPOINTMENT_EXCLUDED_BY_DATE'
+  | 'WORKSPACE_APPOINTMENT_INCLUDED'
+  | 'FRONTEND_FILTER_EXCLUDED'
+  | 'DUPLICATE_ACTIVE_SCHEDULE';
+
+export function normalizeDateIST(raw: string | undefined | null): string {
+  const s = (raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (!s) return '';
+  return toISTDateISO(s);
+}
+
+function logTeleconsultDiagnostic(
+  code: TeleconsultDiagnosticCode,
+  meta: Record<string, string | number | boolean | undefined>
+): void {
+  const isWarn =
+    code === 'DOCTOR_IDENTITY_AMBIGUOUS' ||
+    code === 'TELECONSULT_SESSION_MISSING' ||
+    code === 'APPOINTMENT_DOCTOR_MISMATCH' ||
+    code === 'SESSION_DOCTOR_MISMATCH' ||
+    code === 'TENANT_MISMATCH' ||
+    code === 'BRANCH_MISMATCH' ||
+    code === 'DUPLICATE_ACTIVE_SCHEDULE';
+  const fn = isWarn ? console.warn : console.info;
+  fn(`[teleconsult.diag:${code}]`, meta);
+}
+
+function sessionsOverlap(
+  aDays: DayOfWeek[],
+  aSessions: { startTime: string; endTime: string }[],
+  bDays: DayOfWeek[],
+  bSessions: { startTime: string; endTime: string }[]
+): boolean {
+  const daySet = new Set(aDays);
+  const sharesDay = bDays.some((d) => daySet.has(d));
+  if (!sharesDay) return false;
+  for (const sa of aSessions) {
+    if (!TIME_RE.test(sa.startTime) || !TIME_RE.test(sa.endTime)) continue;
+    const aStart = parseMinutes(sa.startTime);
+    const aEnd = parseMinutes(sa.endTime);
+    for (const sb of bSessions) {
+      if (!TIME_RE.test(sb.startTime) || !TIME_RE.test(sb.endTime)) continue;
+      const bStart = parseMinutes(sb.startTime);
+      const bEnd = parseMinutes(sb.endTime);
+      if (aStart < bEnd && bStart < aEnd) return true;
+    }
+  }
+  return false;
+}
 
 const WEEKDAYS: DayOfWeek[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -107,16 +169,19 @@ export function hasActiveMinorConsent(db: HmsDatabase, tenantId: string, patient
 }
 
 /**
- * Resolves any doctor identifier stored on appointments/sessions (`user.id`, `hrEmployee.id`,
- * or `membership.id`) to the canonical authenticated User ID within the same tenant.
+ * Resolves any doctor identifier stored on appointments/sessions/schedules (`user.id`,
+ * `hrEmployee.id`, or `membership.id`) to the canonical authenticated User ID within the
+ * same tenant. Rejects ambiguous conflicts rather than silently guessing.
  */
-export function resolveDoctorUserIdFromRef(
+export function resolveDoctorUserIdDetailed(
   db: HmsDatabase,
   tenantId: string,
   rawRef: string | undefined | null
-): string | undefined {
+): { userId?: string; source?: 'user' | 'hrEmployee' | 'membership'; ambiguous?: boolean } {
   const ref = rawRef?.trim();
-  if (!ref) return undefined;
+  if (!ref) return {};
+
+  const candidates = new Map<string, 'user' | 'hrEmployee' | 'membership'>();
 
   const directUser = db.users.find((u) => u.id === ref && u.deletedAt === null);
   if (directUser) {
@@ -125,20 +190,48 @@ export function resolveDoctorUserIdFromRef(
       db.memberships.some(
         (m) => m.userId === directUser.id && m.tenantId === tenantId && m.deletedAt === null
       );
-    if (inTenant) return directUser.id;
+    if (inTenant) candidates.set(directUser.id, 'user');
   }
 
-  const hrEmp = db.hrEmployees.find(
-    (e) => e.id === ref && e.tenantId === tenantId && e.deletedAt === null && e.linkedUserId
+  const hrMatches = db.hrEmployees.filter(
+    (e) => e.id === ref && e.tenantId === tenantId && e.deletedAt === null && Boolean(e.linkedUserId)
   );
-  if (hrEmp?.linkedUserId) return hrEmp.linkedUserId;
+  for (const e of hrMatches) {
+    if (e.linkedUserId && !candidates.has(e.linkedUserId)) {
+      candidates.set(e.linkedUserId, 'hrEmployee');
+    }
+  }
 
-  const mem = db.memberships.find(
-    (m) => m.id === ref && m.tenantId === tenantId && m.deletedAt === null
+  const memMatches = db.memberships.filter(
+    (m) => m.id === ref && m.tenantId === tenantId && m.deletedAt === null && Boolean(m.userId)
   );
-  if (mem?.userId) return mem.userId;
+  for (const m of memMatches) {
+    if (m.userId && !candidates.has(m.userId)) {
+      candidates.set(m.userId, 'membership');
+    }
+  }
 
-  return undefined;
+  if (candidates.size > 1) {
+    logTeleconsultDiagnostic('DOCTOR_IDENTITY_AMBIGUOUS', {
+      tenantId,
+      refPrefix: ref.slice(0, 12),
+      candidateCount: candidates.size,
+    });
+    return { ambiguous: true };
+  }
+  if (candidates.size === 1) {
+    const [userId, source] = [...candidates.entries()][0];
+    return { userId, source };
+  }
+  return {};
+}
+
+export function resolveDoctorUserIdFromRef(
+  db: HmsDatabase,
+  tenantId: string,
+  rawRef: string | undefined | null
+): string | undefined {
+  return resolveDoctorUserIdDetailed(db, tenantId, rawRef).userId;
 }
 
 export interface DoctorIdentityResolution {
@@ -292,24 +385,51 @@ export function resolveDoctorIdentity(db: HmsDatabase, session: SessionContext):
 export function isAssignedDoctorForTeleconsult(
   db: HmsDatabase,
   doctorIdentity: DoctorIdentityResolution,
-  tc: Pick<TeleconsultSession, 'tenantId' | 'doctorId' | 'appointmentId'>
+  tc: Pick<TeleconsultSession, 'tenantId' | 'doctorId' | 'appointmentId'> & { id?: string }
 ): boolean {
   if (!doctorIdentity.resolved || !doctorIdentity.isDoctorRoleMember || !doctorIdentity.doctorUserId) {
     return false;
   }
-  const canonicalTcDoctor = resolveDoctorUserIdFromRef(db, tc.tenantId, tc.doctorId);
+  const canonicalTcRes = resolveDoctorUserIdDetailed(db, tc.tenantId, tc.doctorId);
+  if (canonicalTcRes.ambiguous) {
+    logTeleconsultDiagnostic('DOCTOR_IDENTITY_AMBIGUOUS', {
+      tenantId: tc.tenantId,
+      sessionId: tc.id,
+      appointmentId: tc.appointmentId,
+    });
+    return false;
+  }
+  const canonicalTcDoctor = canonicalTcRes.userId;
+
+  const linkedApt = tc.appointmentId
+    ? db.appointments.find(
+        (a) => a.id === tc.appointmentId && a.tenantId === tc.tenantId && a.deletedAt === null
+      )
+    : undefined;
+  const canonicalAptDoctor = linkedApt
+    ? resolveDoctorUserIdFromRef(db, tc.tenantId, linkedApt.doctorId)
+    : undefined;
+
+  if (canonicalTcDoctor && canonicalAptDoctor && canonicalTcDoctor !== canonicalAptDoctor) {
+    logTeleconsultDiagnostic('SESSION_DOCTOR_MISMATCH', {
+      tenantId: tc.tenantId,
+      sessionId: tc.id,
+      appointmentId: tc.appointmentId,
+      sessionMatchesCurrent: canonicalTcDoctor === doctorIdentity.doctorUserId,
+      appointmentMatchesCurrent: canonicalAptDoctor === doctorIdentity.doctorUserId,
+    });
+    return false;
+  }
+
   if (canonicalTcDoctor && canonicalTcDoctor === doctorIdentity.doctorUserId) {
     return true;
   }
   // If tc.doctorId was missing/unresolvable (legacy record), resolve through the linked appointment.
-  if (!canonicalTcDoctor && tc.appointmentId) {
-    const linkedApt = db.appointments.find(
-      (a) => a.id === tc.appointmentId && a.tenantId === tc.tenantId && a.deletedAt === null
-    );
-    const canonicalAptDoctor = resolveDoctorUserIdFromRef(db, tc.tenantId, linkedApt?.doctorId);
-    if (canonicalAptDoctor && canonicalAptDoctor === doctorIdentity.doctorUserId) {
-      return true;
-    }
+  if (!canonicalTcDoctor && canonicalAptDoctor && canonicalAptDoctor === doctorIdentity.doctorUserId) {
+    return true;
+  }
+  if (canonicalTcDoctor && canonicalTcDoctor !== doctorIdentity.doctorUserId) {
+    return false;
   }
   return false;
 }
@@ -512,24 +632,59 @@ function getTeleconsultRoleCodes(db: HmsDatabase, tenantId: string, roleIds?: st
   return [...codes];
 }
 
-function resolveEligibleTeleconsultDoctor(db: HmsDatabase, tenantId: string, doctorId: string) {
-  const membership = db.memberships.find(
-    (m) => m.userId === doctorId && m.tenantId === tenantId && m.deletedAt === null
+function resolveEligibleTeleconsultDoctor(db: HmsDatabase, tenantId: string, doctorRef: string) {
+  const refRes = resolveDoctorUserIdDetailed(db, tenantId, doctorRef);
+  if (refRes.ambiguous) {
+    return {
+      user: undefined,
+      membership: undefined,
+      hrEmp: undefined,
+      memberships: [],
+      roleCodes: [] as ('doctor' | 'resident')[],
+      isUserActive: false,
+      isHrActive: false,
+      isActive: false,
+      ambiguous: true,
+    };
+  }
+  const canonicalUserId = refRes.userId ?? doctorRef.trim();
+  const memberships = db.memberships.filter(
+    (m) => m.userId === canonicalUserId && m.tenantId === tenantId && m.deletedAt === null
   );
+  const usableMemberships = memberships.filter((m) => isMembershipUsable(m));
+  const roleCodesSet = new Set<'doctor' | 'resident'>();
+  let preferredMembership = usableMemberships[0] ?? memberships[0];
+  for (const m of usableMemberships) {
+    const codes = getTeleconsultRoleCodes(db, tenantId, m.roleIds);
+    for (const rc of codes) roleCodesSet.add(rc);
+    if (codes.length > 0 && (!preferredMembership || getTeleconsultRoleCodes(db, tenantId, preferredMembership.roleIds).length === 0)) {
+      preferredMembership = m;
+    }
+  }
+  const roleCodes = [...roleCodesSet];
   const user = db.users.find(
     (u) =>
-      u.id === doctorId &&
+      u.id === canonicalUserId &&
       u.deletedAt === null &&
-      (u.tenantId === tenantId || Boolean(membership))
+      (u.tenantId === tenantId || usableMemberships.length > 0)
   );
   const hrEmp = db.hrEmployees.find(
-    (e) => e.tenantId === tenantId && e.linkedUserId === doctorId && e.deletedAt === null
+    (e) => e.tenantId === tenantId && e.linkedUserId === canonicalUserId && e.deletedAt === null
   );
-  const roleCodes = membership ? getTeleconsultRoleCodes(db, tenantId, membership.roleIds) : [];
-  const isUserActive = Boolean(user && user.isActive && isMembershipUsable(membership));
+  const isUserActive = Boolean(user && user.isActive && usableMemberships.length > 0);
   const isHrActive = hrEmp ? hrEmp.status === 'active' : true;
   const isActive = isUserActive && isHrActive && roleCodes.length > 0;
-  return { user, membership, hrEmp, roleCodes, isUserActive, isHrActive, isActive };
+  return {
+    user,
+    membership: preferredMembership,
+    hrEmp,
+    memberships: usableMemberships,
+    roleCodes,
+    isUserActive,
+    isHrActive,
+    isActive,
+    ambiguous: false,
+  };
 }
 
 function validateScheduleInput(input: {
@@ -591,7 +746,8 @@ function assertScheduleManager(
 ): boolean {
   const canApprove = hasPermission(session, 'telemedicine.approve');
   if (!canApprove) {
-    if (session.activeRoleCode !== 'doctor' || targetDoctorId !== session.userId) {
+    const resolvedTarget = resolveDoctorUserIdFromRef(db, session.tenantId, targetDoctorId);
+    if (session.activeRoleCode !== 'doctor' || resolvedTarget !== session.userId) {
       requirePermission(db, session, 'telemedicine.approve', 'telemedicine');
     }
   }
@@ -636,6 +792,25 @@ export interface TeleconsultScheduleLocation {
   branchName: string;
   isDoctorActive: boolean;
   roleLabel: string;
+  canonicalDoctorUserId?: string;
+  doctorEmail?: string;
+  duplicateReason?: string;
+  sameNameDifferentDoctor?: boolean;
+}
+
+export interface MissingSessionAppointment {
+  appointmentId: string;
+  patientId: string;
+  patientName: string;
+  patientUhid: string;
+  doctorId: string;
+  canonicalDoctorUserId?: string;
+  doctorName: string;
+  departmentName: string;
+  branchId: string;
+  scheduledDate: string;
+  slotTime: string;
+  status: string;
 }
 
 export const telemedicineApi = {
@@ -684,7 +859,10 @@ export const telemedicineApi = {
       const primaryHospital = hospitalMap.get(primaryHospitalId);
 
       const doctorSchedules = db.teleconsultSchedules.filter(
-        (s) => s.tenantId === session.tenantId && s.doctorId === user.id && s.deletedAt === null
+        (s) =>
+          s.tenantId === session.tenantId &&
+          s.deletedAt === null &&
+          resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === user.id
       );
       const matchedSchedule = branchId
         ? doctorSchedules.find((s) => s.branchId === branchId)
@@ -746,6 +924,20 @@ export const telemedicineApi = {
 
     const doctorIdentity = resolveDoctorIdentity(db, session);
 
+    if (doctorIdentity.isDoctorView) {
+      logTeleconsultDiagnostic(
+        doctorIdentity.resolved ? 'DOCTOR_IDENTITY_RESOLVED' : 'DOCTOR_IDENTITY_AMBIGUOUS',
+        {
+          tenantId: session.tenantId,
+          branchId: session.branchId,
+          role: session.activeRoleCode,
+          resolved: doctorIdentity.resolved,
+          hasHrLink: Boolean(doctorIdentity.hrEmployeeId),
+          membershipCount: doctorIdentity.membershipIds.length,
+        }
+      );
+    }
+
     // Strict tenant isolation (even when Super Admin is scoped to a hospital) + live branch isolation
     const allSchedules = db.teleconsultSchedules
       .filter((s) => s.deletedAt === null && s.tenantId === session.tenantId && canAccessBranch(session, s.branchId, db))
@@ -760,9 +952,12 @@ export const telemedicineApi = {
 
     const scheduleLocations: Record<string, TeleconsultScheduleLocation> = {};
     const schedules: TeleconsultSchedule[] = [];
+    const activeByCanonicalBranch = new Map<string, TeleconsultSchedule[]>();
+    const activeByDisplayName = new Map<string, Set<string>>();
 
     for (const s of allSchedules) {
       const resolved = resolveEligibleTeleconsultDoctor(db, session.tenantId, s.doctorId);
+      const canonicalDocId = resolved.user?.id ?? resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId);
       const branch = branchMap.get(s.branchId);
       const hospital = hospitalMap.get(s.hospitalId || branch?.hospitalId || '');
       scheduleLocations[s.id] = {
@@ -774,14 +969,72 @@ export const telemedicineApi = {
           : resolved.roleCodes.includes('resident')
           ? 'Resident Doctor'
           : 'Staff',
+        canonicalDoctorUserId: canonicalDocId,
+        doctorEmail: resolved.user?.email,
       };
       if (s.isActive && resolved.isActive) {
         schedules.push(s);
+        if (canonicalDocId) {
+          const groupKey = `${s.tenantId}:${s.branchId}:${canonicalDocId}`;
+          const list = activeByCanonicalBranch.get(groupKey) ?? [];
+          list.push(s);
+          activeByCanonicalBranch.set(groupKey, list);
+          const nameKey = s.doctorName.trim().toLowerCase();
+          const nameSet = activeByDisplayName.get(nameKey) ?? new Set<string>();
+          nameSet.add(canonicalDocId);
+          activeByDisplayName.set(nameKey, nameSet);
+        }
+      }
+    }
+
+    // Annotate duplicate/overlapping active schedules and same-name different-doctor profiles safely
+    const duplicateScheduleIds: string[] = [];
+    for (const [, list] of activeByCanonicalBranch) {
+      if (list.length <= 1) continue;
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          const a = list[i];
+          const b = list[j];
+          const overlaps = sessionsOverlap(a.workingDays, a.sessions, b.workingDays, b.sessions);
+          const reason = overlaps
+            ? 'Overlapping active schedule for the same doctor in this branch'
+            : 'Multiple schedules configured for the same doctor in this branch';
+          if (overlaps) {
+            scheduleLocations[a.id].duplicateReason = reason;
+            scheduleLocations[b.id].duplicateReason = reason;
+            if (!duplicateScheduleIds.includes(a.id)) duplicateScheduleIds.push(a.id);
+            if (!duplicateScheduleIds.includes(b.id)) duplicateScheduleIds.push(b.id);
+            logTeleconsultDiagnostic('DUPLICATE_ACTIVE_SCHEDULE', {
+              tenantId: a.tenantId,
+              branchId: a.branchId,
+              scheduleA: a.id,
+              scheduleB: b.id,
+              canonicalDoctorUserId: scheduleLocations[a.id].canonicalDoctorUserId,
+            });
+          }
+        }
+      }
+    }
+    for (const s of schedules) {
+      const nameSet = activeByDisplayName.get(s.doctorName.trim().toLowerCase());
+      if (nameSet && nameSet.size > 1) {
+        scheduleLocations[s.id].sameNameDifferentDoctor = true;
       }
     }
 
     let sessions = db.teleconsultSessions
-      .filter((s) => s.deletedAt === null && s.tenantId === session.tenantId && canAccessBranch(session, s.branchId, db))
+      .filter((s) => {
+        if (s.deletedAt !== null) return false;
+        if (s.tenantId !== session.tenantId) return false;
+        if (!canAccessBranch(session, s.branchId, db)) return false;
+        return true;
+      })
+      .map((s) => {
+        const normalizedDate = normalizeDateIST(s.scheduledDate);
+        return normalizedDate && normalizedDate !== s.scheduledDate
+          ? { ...s, scheduledDate: normalizedDate }
+          : s;
+      })
       .sort((a, b) => `${b.scheduledDate} ${b.slotTime}`.localeCompare(`${a.scheduledDate} ${a.slotTime}`));
 
     if (session.activeRoleCode === 'patient_portal') {
@@ -790,13 +1043,65 @@ export const telemedicineApi = {
     } else if (doctorIdentity.isDoctorView) {
       // Doctor Panel strictly shows only appointments mapped to the authenticated doctor's resolved profile
       sessions = doctorIdentity.resolved
-        ? sessions.filter((s) => isAssignedDoctorForTeleconsult(db, doctorIdentity, s))
+        ? sessions.filter((s) => {
+            const matched = isAssignedDoctorForTeleconsult(db, doctorIdentity, s);
+            if (matched) {
+              logTeleconsultDiagnostic('WORKSPACE_APPOINTMENT_INCLUDED', {
+                tenantId: s.tenantId,
+                branchId: s.branchId,
+                appointmentId: s.appointmentId,
+                sessionId: s.id,
+                status: s.status,
+              });
+            }
+            return matched;
+          })
         : [];
     }
 
     const doctorMatchedSessionIds = doctorIdentity.resolved
       ? sessions.filter((s) => isAssignedDoctorForTeleconsult(db, doctorIdentity, s)).map((s) => s.id)
       : [];
+
+    // Detect teleconsultation appointments that are missing a linked TeleconsultSession
+    const existingSessionAptIds = new Set(
+      db.teleconsultSessions
+        .filter((t) => t.tenantId === session.tenantId && t.deletedAt === null)
+        .map((t) => t.appointmentId)
+    );
+    const missingSessionAppointments: MissingSessionAppointment[] = [];
+    for (const apt of db.appointments) {
+      if (apt.deletedAt !== null || apt.tenantId !== session.tenantId) continue;
+      if (apt.appointmentType !== 'teleconsultation') continue;
+      if (!canAccessBranch(session, apt.branchId, db)) continue;
+      if (existingSessionAptIds.has(apt.id)) continue;
+      const canonicalAptDoc = resolveDoctorUserIdFromRef(db, session.tenantId, apt.doctorId);
+      if (doctorIdentity.isDoctorView) {
+        if (!doctorIdentity.resolved || canonicalAptDoc !== doctorIdentity.doctorUserId) continue;
+      } else if (session.activeRoleCode === 'patient_portal') {
+        continue;
+      }
+      logTeleconsultDiagnostic('TELECONSULT_SESSION_MISSING', {
+        tenantId: apt.tenantId,
+        branchId: apt.branchId,
+        appointmentId: apt.id,
+        canonicalDoctorMatched: Boolean(canonicalAptDoc && canonicalAptDoc === doctorIdentity.doctorUserId),
+      });
+      missingSessionAppointments.push({
+        appointmentId: apt.id,
+        patientId: apt.patientId,
+        patientName: apt.patientName,
+        patientUhid: apt.patientUhid,
+        doctorId: apt.doctorId,
+        canonicalDoctorUserId: canonicalAptDoc,
+        doctorName: apt.doctorName,
+        departmentName: apt.departmentName,
+        branchId: apt.branchId,
+        scheduledDate: normalizeDateIST(apt.appointmentDate),
+        slotTime: apt.slotTime,
+        status: apt.status,
+      });
+    }
 
     const visibleSessionIds = new Set(sessions.map((s) => s.id));
     const policy = getOrEnsureTenantPolicy(db, session);
@@ -805,13 +1110,25 @@ export const telemedicineApi = {
         ? new Set(resolvePortalPatients(db, session).map((p) => p.id))
         : null;
 
-    // Align reminder/notification scope strictly with the visible appointments list
-    // so doctors never see phantom reminders for hidden/other-doctor/other-branch visits.
+    // Align reminder/notification scope strictly with the visible authorized appointments list
+    // or explicitly addressed canonical recipient doctor so doctors never see phantom or other-doctor alerts.
     const notifications = db.teleconsultNotifications
       .filter((n) => n.deletedAt === null && n.tenantId === session.tenantId)
       .filter((n) => {
         if (portalPatientIds) {
           return Boolean(n.recipientPatientId && portalPatientIds.has(n.recipientPatientId));
+        }
+        if (doctorIdentity.isDoctorView) {
+          if (visibleSessionIds.has(n.teleconsultId)) return true;
+          if (
+            doctorIdentity.resolved &&
+            doctorIdentity.doctorUserId &&
+            n.recipientUserId &&
+            resolveDoctorUserIdFromRef(db, session.tenantId, n.recipientUserId) === doctorIdentity.doctorUserId
+          ) {
+            return visibleSessionIds.has(n.teleconsultId);
+          }
+          return false;
         }
         return visibleSessionIds.has(n.teleconsultId);
       })
@@ -819,15 +1136,38 @@ export const telemedicineApi = {
 
     const reports = telemedicineApi.getTelemedicineReports(session);
 
+    // Doctor-scoped summary counts so the Doctor Panel clearly distinguishes personal vs hospital-wide metrics
+    const myCompletedRows = sessions.filter((r) => r.status === 'completed');
+    const myNoShowCount = sessions.filter((r) => r.status === 'no_show').length;
+    const myTechFailCount = sessions.filter((r) => r.status === 'technical_failure').length;
+    const myTerminalOrVisited = myCompletedRows.length + myNoShowCount + myTechFailCount;
+    const myDurations = myCompletedRows.map((r) => r.durationMinutes ?? 0).filter((d) => d > 0);
+    const myReports: TeleconsultReportSummary = {
+      totalSessions: sessions.length,
+      bookedCount: sessions.filter((r) => r.status === 'booked').length,
+      waitingCount: sessions.filter((r) => r.status === 'patient_waiting').length,
+      inConsultationCount: sessions.filter((r) => r.status === 'in_consultation').length,
+      completedCount: myCompletedRows.length,
+      noShowCount: myNoShowCount,
+      cancelledCount: sessions.filter((r) => r.status === 'cancelled').length,
+      technicalFailureCount: myTechFailCount,
+      noShowRatePercent: myTerminalOrVisited > 0 ? Math.round((myNoShowCount / myTerminalOrVisited) * 1000) / 10 : 0,
+      avgDurationMinutes: myDurations.length > 0 ? Math.round((myDurations.reduce((a, b) => a + b, 0) / myDurations.length) * 10) / 10 : 0,
+      collectedRevenuePaise: sessions.filter((r) => r.paymentStatus === 'paid').reduce((a, b) => a + b.feePaise, 0),
+    };
+
     return {
       schedules,
       allSchedules,
       scheduleLocations,
+      duplicateScheduleIds,
       sessions,
       doctorMatchedSessionIds,
+      missingSessionAppointments,
       policy,
       notifications,
       reports,
+      myReports,
       doctorIdentity,
     };
   },
@@ -836,39 +1176,45 @@ export const telemedicineApi = {
     session: SessionContext,
     doctorId: string,
     date: string,
-    branchId?: string
+    branchId?: string,
+    scheduleId?: string
   ): TeleconsultSlotOption[] {
     const db = getDb();
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return [];
+    const normalizedDate = normalizeDateIST(date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) return [];
+
+    const canonicalDoctorId = resolveDoctorUserIdFromRef(db, session.tenantId, doctorId);
+    if (!canonicalDoctorId) return [];
 
     const activeSchedules = db.teleconsultSchedules.filter(
       (s) =>
         s.tenantId === session.tenantId &&
-        s.doctorId === doctorId &&
         s.isActive &&
         s.deletedAt === null &&
-        canAccessBranch(session, s.branchId, db)
+        canAccessBranch(session, s.branchId, db) &&
+        resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === canonicalDoctorId
     );
     const sch =
+      (scheduleId ? activeSchedules.find((s) => s.id === scheduleId) : undefined) ??
       (branchId ? activeSchedules.find((s) => s.branchId === branchId) : undefined) ??
       activeSchedules.find((s) => s.branchId === session.branchId) ??
       activeSchedules[0];
     if (!sch) return [];
 
-    const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, doctorId);
+    const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, canonicalDoctorId);
     if (!resolvedDoc.isActive) return [];
 
-    const d = new Date(`${date}T00:00:00`);
+    const d = new Date(`${normalizedDate}T00:00:00Z`);
     if (Number.isNaN(d.getTime())) return [];
-    const dayName = WEEKDAYS[d.getDay()];
+    const dayName = WEEKDAYS[d.getUTCDay()];
     if (!sch.workingDays.includes(dayName)) return [];
 
     const onLeave = db.doctorLeaves.some(
       (l) =>
         l.tenantId === session.tenantId &&
-        l.date === date &&
-        (l.doctorId === doctorId || l.kind === 'holiday') &&
+        normalizeDateIST(l.date) === normalizedDate &&
+        (l.kind === 'holiday' || resolveDoctorUserIdFromRef(db, session.tenantId, l.doctorId) === canonicalDoctorId) &&
         l.deletedAt === null
     );
     if (onLeave) return [];
@@ -878,10 +1224,10 @@ export const telemedicineApi = {
         .filter(
           (t) =>
             t.tenantId === session.tenantId &&
-            t.doctorId === doctorId &&
-            t.scheduledDate === date &&
+            normalizeDateIST(t.scheduledDate) === normalizedDate &&
             t.status !== 'cancelled' &&
-            t.deletedAt === null
+            t.deletedAt === null &&
+            resolveDoctorUserIdFromRef(db, session.tenantId, t.doctorId) === canonicalDoctorId
         )
         .map((t) => t.slotTime)
     );
@@ -940,19 +1286,53 @@ export const telemedicineApi = {
         if (!canAccessBranch(session, branch.id)) {
           throw new ForbiddenError('You do not have access to the selected branch.');
         }
+        const canonicalSchDoc = resolveDoctorUserIdFromRef(db, session.tenantId, sch.doctorId);
         const dup = db.teleconsultSchedules.find(
           (s) =>
             s.id !== sch.id &&
             s.tenantId === session.tenantId &&
             s.branchId === branch.id &&
-            s.doctorId === sch.doctorId &&
-            s.deletedAt === null
+            s.deletedAt === null &&
+            Boolean(canonicalSchDoc) &&
+            resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === canonicalSchDoc
         );
         if (dup) {
+          logTeleconsultDiagnostic('DUPLICATE_ACTIVE_SCHEDULE', {
+            tenantId: session.tenantId,
+            branchId: branch.id,
+            existingScheduleId: dup.id,
+            canonicalDoctorUserId: canonicalSchDoc,
+          });
           throw new ValidationError(`${sch.doctorName} already has a teleconsultation schedule in ${branch.name}.`);
         }
         sch.branchId = branch.id;
         sch.hospitalId = branch.hospitalId;
+      }
+
+      if (Boolean(input.isActive)) {
+        const canonicalSchDoc = resolveDoctorUserIdFromRef(db, session.tenantId, sch.doctorId);
+        const overlapDup = db.teleconsultSchedules.find(
+          (s) =>
+            s.id !== sch.id &&
+            s.tenantId === session.tenantId &&
+            s.branchId === sch.branchId &&
+            s.isActive &&
+            s.deletedAt === null &&
+            Boolean(canonicalSchDoc) &&
+            resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === canonicalSchDoc &&
+            sessionsOverlap(validated.workingDays, validated.sessions, s.workingDays, s.sessions)
+        );
+        if (overlapDup) {
+          logTeleconsultDiagnostic('DUPLICATE_ACTIVE_SCHEDULE', {
+            tenantId: session.tenantId,
+            branchId: sch.branchId,
+            existingScheduleId: overlapDup.id,
+            canonicalDoctorUserId: canonicalSchDoc,
+          });
+          throw new ValidationError(
+            `${sch.doctorName} already has an overlapping active teleconsultation schedule in this branch.`
+          );
+        }
       }
 
       const prevActive = sch.isActive;
@@ -1018,10 +1398,16 @@ export const telemedicineApi = {
       (s) =>
         s.tenantId === session.tenantId &&
         s.branchId === branch.id &&
-        s.doctorId === doc.id &&
-        s.deletedAt === null
+        s.deletedAt === null &&
+        resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === doc.id
     );
     if (existingDup) {
+      logTeleconsultDiagnostic('DUPLICATE_ACTIVE_SCHEDULE', {
+        tenantId: session.tenantId,
+        branchId: branch.id,
+        existingScheduleId: existingDup.id,
+        canonicalDoctorUserId: doc.id,
+      });
       throw new ValidationError(
         `${doc.fullName} already has a teleconsultation schedule in ${branch.name} (${existingDup.isActive ? 'Active' : 'Paused'}). Edit or reactivate it instead.`
       );
@@ -1132,13 +1518,16 @@ export const telemedicineApi = {
     assertTenantScope(db, session, sch.tenantId, 'telemedicine', sch.id);
     assertScheduleManager(db, session, sch.doctorId, sch.branchId);
 
+    const canonicalSchDoc = resolveDoctorUserIdFromRef(db, session.tenantId, sch.doctorId);
     const activeBookings = db.teleconsultSessions.filter(
       (t) =>
         t.tenantId === session.tenantId &&
         t.branchId === sch.branchId &&
-        t.doctorId === sch.doctorId &&
         t.deletedAt === null &&
-        (t.status === 'booked' || t.status === 'patient_waiting' || t.status === 'in_consultation')
+        (t.status === 'booked' || t.status === 'patient_waiting' || t.status === 'in_consultation') &&
+        (Boolean(canonicalSchDoc)
+          ? resolveDoctorUserIdFromRef(db, session.tenantId, t.doctorId) === canonicalSchDoc
+          : t.doctorId === sch.doctorId)
     );
     if (activeBookings.length > 0) {
       throw new ValidationError(
@@ -1237,10 +1626,13 @@ export const telemedicineApi = {
     input: {
       patientId: string;
       doctorId: string;
+      scheduleId?: string;
+      branchId?: string;
       scheduledDate: string;
       slotTime: string;
       chiefComplaint: string;
       isFirstConsult?: boolean;
+      idempotencyKey?: string;
     }
   ): TeleconsultSession {
     const db = getDb();
@@ -1279,22 +1671,66 @@ export const telemedicineApi = {
       throw new ValidationError('Teleconsultation booking blocked: Treatment consent is revoked.');
     }
 
+    const normalizedDate = normalizeDateIST(input.scheduledDate);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
+      throw new ValidationError('Please select a valid consultation date.');
+    }
+
+    // Resolve doctor canonically across user.id, hrEmployee.id, and membership.id
+    const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, input.doctorId);
+    if (resolvedDoc.ambiguous) {
+      throw new ValidationError('Selected doctor identity is ambiguous. Please contact hospital administration.');
+    }
+    if (!resolvedDoc.user || !resolvedDoc.isActive) {
+      throw new ValidationError('Selected doctor is currently inactive or missing an active Doctor role.');
+    }
+    const canonicalDoctorId = resolvedDoc.user.id;
+
+    logTeleconsultDiagnostic('DOCTOR_IDENTITY_RESOLVED', {
+      tenantId: session.tenantId,
+      canonicalDoctorUserId: canonicalDoctorId,
+      inputMatchesCanonical: input.doctorId === canonicalDoctorId,
+      hasHrLink: Boolean(resolvedDoc.hrEmp),
+    });
+
+    if (input.branchId && !canAccessBranch(session, input.branchId, db)) {
+      logTeleconsultDiagnostic('BRANCH_MISMATCH', {
+        tenantId: session.tenantId,
+        requestedBranchId: input.branchId,
+        sessionBranchId: session.branchId,
+      });
+      throw new ForbiddenError('You do not have access to the selected branch.');
+    }
+
     const activeMatches = db.teleconsultSchedules.filter(
       (s) =>
         s.tenantId === session.tenantId &&
-        s.doctorId === input.doctorId &&
         s.isActive &&
         s.deletedAt === null &&
-        canAccessBranch(session, s.branchId, db)
+        canAccessBranch(session, s.branchId, db) &&
+        resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === canonicalDoctorId
     );
     const sch =
+      (input.scheduleId ? activeMatches.find((s) => s.id === input.scheduleId) : undefined) ??
+      (input.branchId ? activeMatches.find((s) => s.branchId === input.branchId) : undefined) ??
       activeMatches.find((s) => s.branchId === session.branchId) ??
       activeMatches[0];
     if (!sch) throw new NotFoundError('Doctor has no active teleconsultation schedule.');
 
-    const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, input.doctorId);
-    if (!resolvedDoc.isActive) {
-      throw new ValidationError('Selected doctor is currently inactive and cannot accept teleconsultation bookings.');
+    // Idempotent duplicate-submission guard (prevents double-click duplicate appointments/sessions)
+    const existingActiveSame = db.teleconsultSessions.find(
+      (t) =>
+        t.tenantId === session.tenantId &&
+        t.branchId === sch.branchId &&
+        t.patientId === patient.id &&
+        normalizeDateIST(t.scheduledDate) === normalizedDate &&
+        t.slotTime === input.slotTime &&
+        t.deletedAt === null &&
+        (t.status === 'booked' || t.status === 'patient_waiting' || t.status === 'in_consultation') &&
+        resolveDoctorUserIdFromRef(db, session.tenantId, t.doctorId) === canonicalDoctorId
+    );
+    if (existingActiveSame) {
+      return existingActiveSame;
     }
 
     const policy = getOrEnsureTenantPolicy(db, session);
@@ -1304,10 +1740,10 @@ export const telemedicineApi = {
       );
     }
 
-    const slots = telemedicineApi.getAvailableSlots(session, input.doctorId, input.scheduledDate, sch.branchId);
+    const slots = telemedicineApi.getAvailableSlots(session, canonicalDoctorId, normalizedDate, sch.branchId, sch.id);
     const matchSlot = slots.find((sl) => sl.time === input.slotTime);
     if (!matchSlot || !matchSlot.available) {
-      throw new ValidationError(`Teleconsultation slot ${input.slotTime} on ${input.scheduledDate} is unavailable or already booked.`);
+      throw new ValidationError(`Teleconsultation slot ${input.slotTime} on ${normalizedDate} is unavailable or already booked.`);
     }
 
     const ts = nowISO();
@@ -1327,66 +1763,38 @@ export const telemedicineApi = {
       ? db.priceVersions.find((p) => p.serviceId === srv.id && p.priceList === patient.payerClass && p.isCurrent) ??
         cashPv
       : undefined;
-    // Apply service payer-class tariff only when it matches the schedule's configured base fee;
-    // otherwise honor the custom fee explicitly set on the doctor's teleconsultation schedule.
     const useServiceTariff = Boolean(payerPv && cashPv && cashPv.amountPaise === sch.feePaise);
     const feePaise = useServiceTariff ? payerPv!.amountPaise : sch.feePaise;
 
-    // 1. Backing Appointment (type = teleconsultation)
-    const apt: Appointment = {
-      id: appointmentId,
-      tenantId: session.tenantId,
-      hospitalId: sch.hospitalId,
-      branchId: sch.branchId,
-      patientId: patient.id,
-      patientName: patient.fullName,
-      patientUhid: patient.uhid,
-      doctorId: sch.doctorId,
-      doctorName: sch.doctorName,
-      departmentName: sch.departmentName,
-      appointmentDate: input.scheduledDate,
-      slotTime: input.slotTime,
-      source: session.activeRoleCode === 'patient_portal' ? 'portal' : 'reception',
-      visitType: input.isFirstConsult ? 'new' : 'follow_up',
-      appointmentType: 'teleconsultation',
-      status: 'booked',
-      chiefComplaint: input.chiefComplaint.trim() || 'Video Teleconsultation',
-      bookedAt: ts,
-      createdAt: ts,
-      createdBy: session.userId,
-      updatedAt: ts,
-      updatedBy: session.userId,
-      version: 1,
-      deletedAt: null,
-    };
-    db.appointments.unshift(apt);
+    // Atomic creation with rollback on any partial failure
+    const prevAptCount = db.appointments.length;
+    const prevChargeCount = db.charges.length;
+    const prevBillCount = db.billingDocuments.length;
+    const prevTcCount = db.teleconsultSessions.length;
+    const prevNotifCount = db.teleconsultNotifications.length;
+    let tc!: TeleconsultSession;
 
-    // 2. Idempotent single Charge for teleconsultation fee
-    let charge = db.charges.find(
-      (c) => c.tenantId === session.tenantId && c.sourceRef === sourceRef && c.deletedAt === null
-    );
-    if (!charge) {
-      charge = {
-        id: generateId('chg'),
+    try {
+      // 1. Backing Appointment (type = teleconsultation) using canonical doctor user ID
+      const apt: Appointment = {
+        id: appointmentId,
         tenantId: session.tenantId,
         hospitalId: sch.hospitalId,
         branchId: sch.branchId,
         patientId: patient.id,
-        appointmentId,
-        sourceRef,
-        serviceId: srv?.id ?? sch.teleconsultServiceId,
-        serviceName: srv?.name ?? `Video Teleconsultation — ${sch.departmentName}`,
-        category: 'consultation',
-        doctorId: sch.doctorId,
-        doctorName: sch.doctorName,
-        priceVersionId: useServiceTariff ? payerPv?.id : undefined,
-        priceList: patient.payerClass,
-        quantity: 1,
-        unitPricePaise: feePaise,
-        gstPercent: srv?.gstPercent ?? 0,
-        totalPaise: feePaise,
-        description: `Teleconsultation fee (${input.scheduledDate} ${input.slotTime})`,
-        status: feePaise === 0 ? 'waived' : 'billed',
+        patientName: patient.fullName,
+        patientUhid: patient.uhid,
+        doctorId: canonicalDoctorId,
+        doctorName: resolvedDoc.user.fullName,
+        departmentName: sch.departmentName,
+        appointmentDate: normalizedDate,
+        slotTime: input.slotTime,
+        source: session.activeRoleCode === 'patient_portal' ? 'portal' : 'reception',
+        visitType: input.isFirstConsult ? 'new' : 'follow_up',
+        appointmentType: 'teleconsultation',
+        status: 'booked',
+        chiefComplaint: input.chiefComplaint.trim() || 'Video Teleconsultation',
+        bookedAt: ts,
         createdAt: ts,
         createdBy: session.userId,
         updatedAt: ts,
@@ -1394,89 +1802,257 @@ export const telemedicineApi = {
         version: 1,
         deletedAt: null,
       };
-      db.charges.unshift(charge);
-    }
-    apt.chargeId = charge.id;
+      db.appointments.unshift(apt);
 
-    // 3. Issue OPD BillingDocument ready for pre-visit collection
-    const billNumber = allocateNumber(db, session.tenantId, sch.branchId, 'opd_bill', session.userId);
-    const bill: BillingDocument = {
-      id: generateId('bdoc'),
-      tenantId: session.tenantId,
-      hospitalId: sch.hospitalId,
-      branchId: sch.branchId,
-      billNumber,
-      seriesType: 'opd',
-      patientId: patient.id,
-      patientName: patient.fullName,
-      patientUhid: patient.uhid,
-      payerClass: patient.payerClass,
-      billedAt: ts,
-      dueDate: input.scheduledDate,
-      status: feePaise === 0 ? 'paid' : 'issued',
-      lines: [
-        {
-          id: generateId('bl'),
-          chargeId: charge.id,
+      // 2. Idempotent single Charge for teleconsultation fee
+      let charge = db.charges.find(
+        (c) => c.tenantId === session.tenantId && c.sourceRef === sourceRef && c.deletedAt === null
+      );
+      if (!charge) {
+        charge = {
+          id: generateId('chg'),
+          tenantId: session.tenantId,
+          hospitalId: sch.hospitalId,
+          branchId: sch.branchId,
+          patientId: patient.id,
+          appointmentId,
           sourceRef,
-          serviceId: charge.serviceId,
-          serviceName: charge.serviceName,
+          serviceId: srv?.id ?? sch.teleconsultServiceId,
+          serviceName: srv?.name ?? `Video Teleconsultation — ${sch.departmentName}`,
           category: 'consultation',
+          doctorId: canonicalDoctorId,
+          doctorName: resolvedDoc.user.fullName,
+          priceVersionId: useServiceTariff ? payerPv?.id : undefined,
+          priceList: patient.payerClass,
           quantity: 1,
           unitPricePaise: feePaise,
-          discountPaise: 0,
-          gstPercent: 0,
-          taxablePaise: feePaise,
-          gstPaise: 0,
-          lineTotalPaise: feePaise,
-        },
-      ],
-      grossPaise: feePaise,
-      discountPaise: 0,
-      taxablePaise: feePaise,
-      gstPaise: 0,
-      netPayablePaise: feePaise,
-      paidPaise: 0,
-      refundedPaise: 0,
-      balanceDuePaise: feePaise,
-      tpaReceivablePaise: 0,
-      createdAt: ts,
-      createdBy: session.userId,
-      updatedAt: ts,
-      updatedBy: session.userId,
-      version: 1,
-      deletedAt: null,
-    };
-    charge.billingDocId = bill.id;
-    db.billingDocuments.unshift(bill);
+          gstPercent: srv?.gstPercent ?? 0,
+          totalPaise: feePaise,
+          description: `Teleconsultation fee (${normalizedDate} ${input.slotTime})`,
+          status: feePaise === 0 ? 'waived' : 'billed',
+          createdAt: ts,
+          createdBy: session.userId,
+          updatedAt: ts,
+          updatedBy: session.userId,
+          version: 1,
+          deletedAt: null,
+        };
+        db.charges.unshift(charge);
+      }
+      apt.chargeId = charge.id;
 
-    // 4. Create TeleconsultSession (recording OFF by default)
-    const tc: TeleconsultSession = {
-      id: teleconsultId,
+      // 3. Issue OPD BillingDocument ready for pre-visit collection
+      const billNumber = allocateNumber(db, session.tenantId, sch.branchId, 'opd_bill', session.userId);
+      const bill: BillingDocument = {
+        id: generateId('bdoc'),
+        tenantId: session.tenantId,
+        hospitalId: sch.hospitalId,
+        branchId: sch.branchId,
+        billNumber,
+        seriesType: 'opd',
+        patientId: patient.id,
+        patientName: patient.fullName,
+        patientUhid: patient.uhid,
+        payerClass: patient.payerClass,
+        billedAt: ts,
+        dueDate: normalizedDate,
+        status: feePaise === 0 ? 'paid' : 'issued',
+        lines: [
+          {
+            id: generateId('bl'),
+            chargeId: charge.id,
+            sourceRef,
+            serviceId: charge.serviceId,
+            serviceName: charge.serviceName,
+            category: 'consultation',
+            quantity: 1,
+            unitPricePaise: feePaise,
+            discountPaise: 0,
+            gstPercent: 0,
+            taxablePaise: feePaise,
+            gstPaise: 0,
+            lineTotalPaise: feePaise,
+          },
+        ],
+        grossPaise: feePaise,
+        discountPaise: 0,
+        taxablePaise: feePaise,
+        gstPaise: 0,
+        netPayablePaise: feePaise,
+        paidPaise: 0,
+        refundedPaise: 0,
+        balanceDuePaise: feePaise,
+        tpaReceivablePaise: 0,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      charge.billingDocId = bill.id;
+      db.billingDocuments.unshift(bill);
+
+      // 4. Create TeleconsultSession (recording OFF by default) linked to canonical doctor user ID
+      tc = {
+        id: teleconsultId,
+        tenantId: session.tenantId,
+        hospitalId: sch.hospitalId,
+        branchId: sch.branchId,
+        appointmentId,
+        appointmentType: 'teleconsultation',
+        roomCode,
+        patientId: patient.id,
+        patientName: patient.fullName,
+        patientUhid: patient.uhid,
+        patientAgeYears: patient.ageYears,
+        patientMobile: patient.mobile,
+        doctorId: canonicalDoctorId,
+        doctorName: resolvedDoc.user.fullName,
+        departmentName: sch.departmentName,
+        scheduledDate: normalizedDate,
+        slotTime: input.slotTime,
+        bookingSource: session.activeRoleCode === 'patient_portal' ? 'portal' : 'reception',
+        chiefComplaint: input.chiefComplaint.trim() || 'Video Teleconsultation',
+        status: 'booked',
+        serviceId: charge.serviceId,
+        feePaise,
+        chargeId: charge.id,
+        billId: bill.id,
+        paymentStatus: feePaise === 0 ? 'paid' : 'pending',
+        recordingEnabled: false,
+        patientRecordingConsent: false,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      db.teleconsultSessions.unshift(tc);
+
+      // 5. Schedule pre-call reminder notification explicitly addressed to the canonical assigned doctor
+      db.teleconsultNotifications.unshift({
+        id: generateId('telnotif'),
+        tenantId: session.tenantId,
+        teleconsultId: tc.id,
+        recipientUserId: canonicalDoctorId,
+        recipientPatientId: patient.id,
+        kind: 'reminder',
+        title: 'Pre-Call Teleconsultation Reminder',
+        message: `Video consultation with ${resolvedDoc.user.fullName} booked for ${normalizedDate} at ${input.slotTime} IST. Pre-visit consent and fee check required before joining.`,
+        createdForDate: normalizedDate,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      });
+
+      recordAudit(db, session, {
+        action: 'create',
+        resource: 'telemedicine',
+        recordId: tc.id,
+        branchIdOverride: sch.branchId,
+        hospitalIdOverride: sch.hospitalId,
+        summary: `Booked teleconsultation ${tc.roomCode} for ${patient.fullName} with ${resolvedDoc.user.fullName} (${normalizedDate} ${input.slotTime})`,
+      });
+      persistDb(db);
+    } catch (err) {
+      if (db.appointments.length > prevAptCount) db.appointments.shift();
+      if (db.charges.length > prevChargeCount) db.charges.shift();
+      if (db.billingDocuments.length > prevBillCount) db.billingDocuments.shift();
+      if (db.teleconsultSessions.length > prevTcCount) db.teleconsultSessions.shift();
+      if (db.teleconsultNotifications.length > prevNotifCount) db.teleconsultNotifications.shift();
+      throw err;
+    }
+
+    logTeleconsultDiagnostic('RECEPTION_BOOKING_CREATED', {
       tenantId: session.tenantId,
-      hospitalId: sch.hospitalId,
       branchId: sch.branchId,
-      appointmentId,
+      appointmentId: tc.appointmentId,
+      canonicalDoctorUserId: canonicalDoctorId,
+      source: tc.bookingSource,
+    });
+    logTeleconsultDiagnostic('TELECONSULT_SESSION_CREATED', {
+      tenantId: session.tenantId,
+      branchId: sch.branchId,
+      appointmentId: tc.appointmentId,
+      sessionId: tc.id,
+      canonicalDoctorUserId: canonicalDoctorId,
+    });
+
+    return tc;
+  },
+
+  /** Safely recovers a missing TeleconsultSession for an existing teleconsultation appointment without duplicating. */
+  recoverMissingTeleconsultSession(session: SessionContext, appointmentId: string): TeleconsultSession {
+    const db = getDb();
+    requirePermission(db, session, 'telemedicine.view', 'telemedicine');
+    const apt = db.appointments.find(
+      (a) => a.id === appointmentId && a.tenantId === session.tenantId && a.deletedAt === null
+    );
+    if (!apt) throw new NotFoundError('Appointment not found.');
+    assertTenantScope(db, session, apt.tenantId, 'telemedicine', apt.id);
+    if (!canAccessBranch(session, apt.branchId, db)) {
+      throw new ForbiddenError('You do not have access to this branch.');
+    }
+    if (apt.appointmentType !== 'teleconsultation') {
+      throw new ValidationError('Only teleconsultation appointments can have a consultation room recovered.');
+    }
+
+    const existing = db.teleconsultSessions.find(
+      (t) => t.tenantId === session.tenantId && t.appointmentId === apt.id && t.deletedAt === null
+    );
+    if (existing) return existing;
+
+    const canonicalDoctorId = resolveDoctorUserIdFromRef(db, session.tenantId, apt.doctorId);
+    if (!canonicalDoctorId) {
+      throw new ValidationError('Cannot recover session: assigned doctor profile could not be resolved.');
+    }
+    const doctorIdentity = resolveDoctorIdentity(db, session);
+    if (doctorIdentity.isDoctorView && canonicalDoctorId !== doctorIdentity.doctorUserId) {
+      throw new ForbiddenError(UNAUTHORIZED_JOIN_MESSAGE);
+    }
+
+    const patient = db.patients.find((p) => p.id === apt.patientId && p.deletedAt === null);
+    const sch = db.teleconsultSchedules.find(
+      (s) =>
+        s.tenantId === session.tenantId &&
+        s.branchId === apt.branchId &&
+        s.deletedAt === null &&
+        resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === canonicalDoctorId
+    );
+    const ts = nowISO();
+    const roomCode = `TELE-${apt.branchId.replace('br-', '').toUpperCase()}-${Math.random()
+      .toString(36)
+      .slice(2, 7)
+      .toUpperCase()}`;
+    const tc: TeleconsultSession = {
+      id: generateId('tele'),
+      tenantId: session.tenantId,
+      hospitalId: apt.hospitalId,
+      branchId: apt.branchId,
+      appointmentId: apt.id,
       appointmentType: 'teleconsultation',
       roomCode,
-      patientId: patient.id,
-      patientName: patient.fullName,
-      patientUhid: patient.uhid,
-      patientAgeYears: patient.ageYears,
-      patientMobile: patient.mobile,
-      doctorId: sch.doctorId,
-      doctorName: sch.doctorName,
-      departmentName: sch.departmentName,
-      scheduledDate: input.scheduledDate,
-      slotTime: input.slotTime,
-      bookingSource: session.activeRoleCode === 'patient_portal' ? 'portal' : 'reception',
-      chiefComplaint: input.chiefComplaint.trim() || 'Video Teleconsultation',
-      status: 'booked',
-      serviceId: charge.serviceId,
-      feePaise,
-      chargeId: charge.id,
-      billId: bill.id,
-      paymentStatus: feePaise === 0 ? 'paid' : 'pending',
+      patientId: apt.patientId,
+      patientName: apt.patientName,
+      patientUhid: apt.patientUhid,
+      patientAgeYears: patient?.ageYears ?? 0,
+      patientMobile: patient?.mobile ?? '',
+      doctorId: canonicalDoctorId,
+      doctorName: apt.doctorName,
+      departmentName: apt.departmentName,
+      scheduledDate: normalizeDateIST(apt.appointmentDate),
+      slotTime: apt.slotTime,
+      bookingSource: apt.source === 'portal' ? 'portal' : 'reception',
+      chiefComplaint: apt.chiefComplaint || 'Video Teleconsultation',
+      status: apt.status === 'cancelled' ? 'cancelled' : apt.status === 'completed' ? 'completed' : 'booked',
+      serviceId: sch?.teleconsultServiceId ?? `srv-${session.tenantId}-tele-1`,
+      feePaise: sch?.feePaise ?? 0,
+      paymentStatus: (sch?.feePaise ?? 0) === 0 ? 'paid' : 'pending',
       recordingEnabled: false,
       patientRecordingConsent: false,
       createdAt: ts,
@@ -1487,18 +2063,16 @@ export const telemedicineApi = {
       deletedAt: null,
     };
     db.teleconsultSessions.unshift(tc);
-
-    // 5. Schedule pre-call reminder notification
     db.teleconsultNotifications.unshift({
       id: generateId('telnotif'),
       tenantId: session.tenantId,
       teleconsultId: tc.id,
-      recipientUserId: sch.doctorId,
-      recipientPatientId: patient.id,
+      recipientUserId: canonicalDoctorId,
+      recipientPatientId: apt.patientId,
       kind: 'reminder',
       title: 'Pre-Call Teleconsultation Reminder',
-      message: `Video consultation with ${sch.doctorName} booked for ${input.scheduledDate} at ${input.slotTime}. Pre-visit consent and fee check required before joining.`,
-      createdForDate: input.scheduledDate,
+      message: `Video consultation with ${apt.doctorName} recovered for ${tc.scheduledDate} at ${tc.slotTime} IST.`,
+      createdForDate: tc.scheduledDate,
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,
@@ -1506,14 +2080,23 @@ export const telemedicineApi = {
       version: 1,
       deletedAt: null,
     });
-
     recordAudit(db, session, {
       action: 'create',
       resource: 'telemedicine',
       recordId: tc.id,
-      summary: `Booked teleconsultation ${tc.roomCode} for ${patient.fullName} with ${sch.doctorName} (${input.scheduledDate} ${input.slotTime})`,
+      branchIdOverride: apt.branchId,
+      hospitalIdOverride: apt.hospitalId,
+      summary: `Recovered missing teleconsult session ${tc.roomCode} for appointment ${apt.id}`,
     });
     persistDb(db);
+    logTeleconsultDiagnostic('TELECONSULT_SESSION_CREATED', {
+      tenantId: session.tenantId,
+      branchId: apt.branchId,
+      appointmentId: apt.id,
+      sessionId: tc.id,
+      canonicalDoctorUserId: canonicalDoctorId,
+      recovered: true,
+    });
     return tc;
   },
 

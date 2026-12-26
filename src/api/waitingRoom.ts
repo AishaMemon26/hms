@@ -6,6 +6,7 @@ import type { TeleconsultSession } from '../types/telemedicine';
 import { generateId, getDb, persistDb } from './store';
 import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, requirePermission } from './guard';
 import { nowISO, todayIST } from '../utils/format';
+import { resolveDoctorUserIdFromRef } from './telemedicine';
 
 export type WaitingRoomDisplayStatus =
   | 'waiting'
@@ -556,9 +557,9 @@ export const waitingRoomApi = {
         const teleSch = db.teleconsultSchedules.find(
           (s) =>
             s.tenantId === session.tenantId &&
-            s.doctorId === doctor.id &&
             s.branchId === apt.branchId &&
-            s.deletedAt === null
+            s.deletedAt === null &&
+            resolveDoctorUserIdFromRef(db, session.tenantId, s.doctorId) === doctor.id
         );
         const teleconsultId = generateId('tele');
         const roomCode = `TELE-${apt.branchId.replace('br-', '').toUpperCase()}-${Math.random()
